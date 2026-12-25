@@ -1,0 +1,162 @@
+// Turning telemetry export on and off while the daemon runs.
+syntax = "proto3";
+
+package anchor.v1;
+
+import "anchor/v1/common.proto";
+
+option go_package = "github.com/veil-net/anchor/api/anchor/v1;anchorv1";
+
+// Observability controls where this daemon exports its telemetry.
+//
+// A service of its own, and daemon-scoped rather than anchor-scoped, for reasons that are
+// the same reason twice. Every call on Node needs a running anchor and refuses without
+// one — but export has to be configurable when nothing is running, which is exactly when
+// a Start that keeps failing is being investigated. And the daemon's own logs and the
+// traces of these RPCs exist when no anchor does, and have to survive the stop-and-start
+// that replacing an anchor performs.
+//
+// It is also the one interface here that tells the daemon to dial an arbitrary network
+// address and ship it this realm's operational detail. For a process that otherwise speaks
+// only over a 0600 Unix socket that is a real widening, so it can be refused registration
+// the way Credentials can: anchord -allow-observability=false.
+service Observability {
+  // SetExport turns export on, off, or reconfigures it, without a restart.
+  //
+  // Enabling against a collector that is not there succeeds. The OTLP exporter does not
+  // dial until it has something to send, so an unreachable collector is reported in
+  // ExportState.last_error rather than refused here — a daemon that would not start
+  // exporting because the collector was down would be a daemon whose telemetry could not
+  // be turned on during the incident it exists for.
+  //
+  // What is refused is a configuration that cannot work at all: an endpoint that is not
+  // host:port, TLS material that does not load, a header with no name. Those are checked
+  // before anything is torn down, so a rejected request leaves the current export exactly
+  // as it was.
+  rpc SetExport(SetExportRequest) returns (SetExportResponse);
+
+  // GetExport reports what is exporting, and which surface last decided it.
+  rpc GetExport(GetExportRequest) returns (GetExportResponse);
+}
+
+// ExportConfig is where to export and what.
+message ExportConfig {
+  // Enabled false turns export off and ignores every other field.
+  bool enabled = 1;
+
+  // Endpoint is host:port of an OTLP/gRPC collector. Required when enabled.
+  string endpoint = 2;
+
+  // Insecure sends plaintext. TLS is the default; this is named for what it does rather
+  // than for the option that would turn it off.
+  bool insecure = 3;
+
+  // Headers accompany every export, which is how a hosted collector is authenticated.
+  // Anything here is a credential: see the note on the config file in docs.
+  map<string, string> headers = 4;
+
+  // Which signals to export: at least one when enabled. All four off is refused with
+  // REASON_EXPORT_NO_SIGNAL, rather than taken as enabled false or run as an export that
+  // sends nothing.
+  bool metrics = 5;
+  bool traces = 6;
+  bool logs = 7;
+
+  // Flows exports a log record for each interval of each IP flow the daemon's observer records
+  // (anchor.observed_flow) and each probe summary it emits (anchor.observed_probe), from the
+  // host's interfaces and from a running anchor's overlay, of each circuit the anchor relays
+  // (anchor.circuit), of each refusal rollup or host-defense alert (anchor.refused, with
+  // stage="host_defense" for host defense), and of each DataNode operation (anchor.data_op):
+  // see docs/observability.md. With no observer running, no IP flow is recorded. The anchor
+  // follows its circuits and refusals only while this is on.
+  bool flows = 19;
+
+  // MetricIntervalNanos is how often accumulated metrics are sent. Zero is 60s.
+  int64 metric_interval_nanos = 8;
+
+  // TraceSampleRatio is the fraction of traces recorded, from 0 to 1. Zero records
+  // all of them, as 1 does: read literally it would record none, which a config that
+  // turned traces on and left this alone would not mean.
+  double trace_sample_ratio = 9;
+
+  // ServiceName names this process at the collector. Empty is "anchord".
+  string service_name = 10;
+
+  // ResourceAttributes are attached to everything exported — a deployment environment,
+  // a region, whatever a dashboard groups by.
+  map<string, string> resource_attributes = 11;
+
+  // ExportTimeoutNanos bounds one attempt; ShutdownTimeoutNanos bounds the final flush
+  // when export is turned off. Zero uses the defaults, 10s and 5s.
+  int64 export_timeout_nanos = 12;
+  int64 shutdown_timeout_nanos = 13;
+
+  // TLS material, as PEM. Empty uses the system pool and no client certificate.
+  Secret ca_cert = 14;
+  Secret client_cert = 15;
+  Secret client_key = 16;
+
+  // LogLevel is the slog level at which logs are exported: -4 debug, 0 info, 4 warn,
+  // 8 error. Zero is info, which is also slog's own zero.
+  int64 log_level = 17;
+
+  // CardinalityLimit bounds the attribute sets one instrument keeps. Zero is 2000;
+  // negative turns the limit off, which a large realm should do on purpose or not at
+  // all — two of the anchor's metrics (anchor_frames_dropped_total and
+  // anchor_frames_marked_total) carry a peer's short ID as a label, for the peers
+  // dropping or marking frames.
+  int64 cardinality_limit = 18;
+}
+
+// ExportSource says which surface last set the configuration.
+//
+// It exists because three of them can, and they disagree by design: a SIGHUP re-reads the
+// file and discards whatever SetExport did. Without this an operator looking at a daemon
+// that is not exporting what they asked for has no way to find out who asked otherwise.
+enum ExportSource {
+  EXPORT_SOURCE_UNSPECIFIED = 0;
+
+  // The file named by -config, applied at startup.
+  EXPORT_SOURCE_CONFIG_FILE = 1;
+
+  // A SetExport call.
+  EXPORT_SOURCE_RPC = 2;
+
+  // A SIGHUP, which re-read the file and discarded any RPC override.
+  EXPORT_SOURCE_SIGHUP = 3;
+}
+
+// ExportState is what is happening now.
+message ExportState {
+  bool enabled = 1;
+  string endpoint = 2;
+  bool metrics = 3;
+  bool traces = 4;
+  bool logs = 5;
+  bool flows = 12;
+
+  ExportSource source = 6;
+
+  // SinceUnixNanos is when this configuration took effect.
+  int64 since_unix_nanos = 7;
+
+  // LastError is the running export's most recent failure, for reading rather than for
+  // parsing. An unreachable collector shows up here and not as a refused SetExport. A
+  // replaced export's final flush is the daemon's log's, not this field's.
+  string last_error = 8;
+  int64 last_error_unix_nanos = 9;
+}
+
+message SetExportRequest {
+  ExportConfig config = 1;
+}
+
+message SetExportResponse {
+  ExportState state = 1;
+}
+
+message GetExportRequest {}
+
+message GetExportResponse {
+  ExportState state = 1;
+}

@@ -1,0 +1,78 @@
+// Sending and receiving overlay messages through the daemon.
+syntax = "proto3";
+
+package anchor.v1;
+
+option go_package = "github.com/veil-net/anchor/api/anchor/v1;anchorv1";
+
+// Messaging carries application messages over the overlay.
+//
+// A message is sealed end to end: nothing between the two anchors can read it, and the
+// protocol name travels inside the sealed payload, so a relay cannot tell one kind of
+// traffic from another. The sender is proved by a signature over the message, so from
+// is who it says it is however many relays it crossed.
+service Messaging {
+  // Send delivers a message to one anchor, connecting first if it must.
+  //
+  // A protocol the anchor answers itself is INVALID_ARGUMENT with REASON_PROTOCOL_RESERVED:
+  // see that reason for the names.
+  rpc Send(SendRequest) returns (SendResponse);
+
+  // Subscribe streams messages for the named protocols.
+  //
+  // The stream is *not* lossy, and that is the difference from WatchEvents. Events
+  // are informative, so a slow watcher loses history; messages are payload, and
+  // dropping them silently would be a lie. A subscriber that stops reading fills its
+  // queue and the stream is terminated with RESOURCE_EXHAUSTED, so it finds out it
+  // fell behind rather than quietly missing traffic. It can reconnect.
+  //
+  // The queue exists because the anchor must not be stalled either: a message handler
+  // that blocked would reach back into the connection's read loop.
+  //
+  // The response headers are sent once the subscription is live — every protocol it names
+  // registered with the anchor and the subscriber added — so a client that waits for them
+  // knows every message from that moment reaches it.
+  //
+  // A protocol the anchor answers itself is INVALID_ARGUMENT with REASON_PROTOCOL_RESERVED,
+  // and nothing is subscribed: a subscription to one would replace the anchor's own handler.
+  // A name too long for any message to carry is INVALID_ARGUMENT with
+  // REASON_PROTOCOL_NAME_TOO_LONG, rather than a stream that never carries anything.
+  rpc Subscribe(SubscribeRequest) returns (stream Message);
+}
+
+message SendRequest {
+  // Dst is the destination AnchorID, in its text form.
+  string dst = 1;
+
+  // Protocol names the handler at the far end. It travels inside the sealed payload.
+  string protocol = 2;
+
+  bytes data = 3;
+}
+
+message SendResponse {
+  // Direct is false when the message went over a relayed circuit.
+  bool direct = 1;
+}
+
+message SubscribeRequest {
+  // Protocols to receive. At least one is required: a subscription to nothing would
+  // be a stream that never carries anything, which is a mistake rather than a
+  // request.
+  repeated string protocols = 1;
+
+  // QueueDepth is how many messages may wait for this subscriber before the stream is
+  // terminated. Zero uses the default, 1024. Past 1048576, or negative, is INVALID_ARGUMENT:
+  // the queue is allocated whole when the stream opens, and the bound is a guard against a
+  // typo rather than a limit anybody should meet.
+  int32 queue_depth = 2;
+}
+
+message Message {
+  // From is the AnchorID that sent it, proved rather than claimed.
+  string from = 1;
+
+  string protocol = 2;
+  bytes data = 3;
+  int64 received_unix_nanos = 4;
+}

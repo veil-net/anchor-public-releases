@@ -1,0 +1,259 @@
+// Decentralized post-quantum RAID data node (anchor/data/1) control and data plane.
+syntax = "proto3";
+
+package anchor.v1;
+
+option go_package = "github.com/veil-net/anchor/api/anchor/v1;anchorv1";
+
+// DataNode manages an opt-in decentralized post-quantum erasure-coded storage
+// engine running in dedicated or co-located mode alongside a hosted anchor.
+service DataNode {
+  // StartDataNode opens the local flat-file shard store and WAL at config.dir
+  // and begins serving anchor/data/1 once an anchor is attached. Confined to
+  // -credentials-dir when set.
+  rpc StartDataNode(StartDataNodeRequest) returns (StartDataNodeResponse);
+
+  // StopDataNode cleanly shuts down anchor/data/1 serving and closes the local store.
+  rpc StopDataNode(StopDataNodeRequest) returns (StopDataNodeResponse);
+
+  // GetDataNodeState returns the current DataNode configuration, PQC suite, and counters.
+  rpc GetDataNodeState(GetDataNodeStateRequest) returns (GetDataNodeStateResponse);
+
+  // CreateBucket creates a bucket locally on this DataNode.
+  rpc CreateBucket(CreateBucketRequest) returns (CreateBucketResponse);
+
+  // ListBuckets returns all locally known buckets and their active key epochs.
+  rpc ListBuckets(ListBucketsRequest) returns (ListBucketsResponse);
+
+  // PutObject encrypts, erasure-codes (or inlines), signs, and distributes an object
+  // across zone-aware HRW peers honoring PolicyDataACL, PolicyDataFreeze, and residency.
+  rpc PutObject(PutObjectRequest) returns (PutObjectResponse);
+
+  // GetObject fetches, verifies (SHA3-512 + Merkle), RS-reconstructs (self-healing if
+  // degraded), and decrypts an object.
+  rpc GetObject(GetObjectRequest) returns (GetObjectResponse);
+
+  // DeleteObject commits and replicates a signed tombstone manifest.
+  rpc DeleteObject(DeleteObjectRequest) returns (DeleteObjectResponse);
+
+  // ListObjects lists live objects under (bucket, prefix).
+  rpc ListObjects(ListObjectsRequest) returns (ListObjectsResponse);
+
+  // RotateBucketKey bumps the bucket's KeyEpoch (lazy DEK rotation) and optionally
+  // re-encrypts all live objects in the bucket under the new epoch.
+  rpc RotateBucketKey(RotateBucketKeyRequest) returns (RotateBucketKeyResponse);
+
+  // ScrubDataNode verifies all local flat-file shards against their SHA3-512 hashes
+  // and queues event-driven repair for any corrupt shards.
+  rpc ScrubDataNode(ScrubDataNodeRequest) returns (ScrubDataNodeResponse);
+
+  // WatchDataEvents streams live anchor.data_op audit events until the client leaves
+  // or the daemon shuts down.
+  rpc WatchDataEvents(WatchDataEventsRequest) returns (stream DataOpEvent);
+}
+
+message DataNodeConfig {
+  // Dir is the local directory storing shards/, meta/wal.log, meta/snapshot.bin,
+  // and meta/storage.kem. Required.
+  string dir = 1;
+
+  // Zone is an optional explicit failure-domain label for HRW placement.
+  string zone = 2;
+
+  // DataShards and ParityShards optionally override automatic ProfileForNodes(N).
+  // Both 0 selects automatic high-resilience profiles.
+  uint32 data_shards = 3;
+  uint32 parity_shards = 4;
+
+  // ScrubIntervalNanos optionally enables periodic background bitrot scrubbing (0 = manual only).
+  int64 scrub_interval_nanos = 5;
+
+  // S3Listen optionally enables the pure-stdlib S3-compatible HTTP gateway on either
+  // "overlay:<port>" (userspace VeilNet overlay IPv6) or an explicit host "<ip>:<port>".
+  // Empty disables the S3 gateway.
+  string s3_listen = 6;
+
+  // S3Region sets the AWS SigV4 region (empty defaults to "veilnet").
+  string s3_region = 7;
+
+  // S3AccessKeyId and S3SecretAccessKey optionally configure static SigV4 credentials.
+  // When both are empty and s3_listen is set, a random crypto/rand keypair is generated
+  // on start and returned once in StartDataNodeResponse.
+  string s3_access_key_id = 8;
+  string s3_secret_access_key = 9;
+
+  // S3CredentialsFile optionally writes an AWS INI credentials file (mode 0600) on start.
+  // Confined to -credentials-dir when set.
+  string s3_credentials_file = 10;
+}
+
+message DataNodeState {
+  bool running = 1;
+  bool anchor_attached = 2;
+  string dir = 3;
+  string zone = 4;
+  string pqc_suite = 5;
+  bytes storage_kem_pub = 6;
+  uint32 data_shards = 7;
+  uint32 parity_shards = 8;
+  uint32 buckets = 9;
+  uint32 objects = 10;
+  uint32 shards = 11;
+  int64 active_streams = 12;
+  uint64 total_ops = 13;
+  uint64 total_refused = 14;
+  uint64 total_repairs = 15;
+  uint64 total_bitrot = 16;
+  uint64 total_canaries = 17;
+  uint64 bytes_read = 18;
+  uint64 bytes_written = 19;
+  string s3_listen = 20;
+  string s3_region = 21;
+  string s3_access_key_id = 22;
+}
+
+message StartDataNodeRequest {
+  DataNodeConfig config = 1;
+}
+
+message StartDataNodeResponse {
+  DataNodeState state = 1;
+
+  // S3AccessKeyId and S3SecretAccessKey are returned once when S3 is enabled on start
+  // (never exposed again by GetDataNodeState).
+  string s3_access_key_id = 2;
+  string s3_secret_access_key = 3;
+  bool s3_credentials_generated = 4;
+}
+
+message StopDataNodeRequest {}
+
+message StopDataNodeResponse {}
+
+message GetDataNodeStateRequest {}
+
+message GetDataNodeStateResponse {
+  DataNodeState state = 1;
+}
+
+message BucketInfo {
+  string name = 1;
+  uint64 key_epoch = 2;
+}
+
+message CreateBucketRequest {
+  string name = 1;
+}
+
+message CreateBucketResponse {}
+
+message ListBucketsRequest {}
+
+message ListBucketsResponse {
+  repeated BucketInfo buckets = 1;
+}
+
+message PutObjectRequest {
+  string bucket = 1;
+  string key = 2;
+  bytes plaintext = 3;
+  string content_type = 4;
+  map<string, string> user_meta = 5;
+  string expected_etag = 6;
+  bool if_none_match = 7;
+}
+
+message PutObjectResponse {
+  string bucket = 1;
+  string key = 2;
+  string etag = 3;
+  uint64 plaintext_size = 4;
+  uint64 key_epoch = 5;
+  bool inline = 6;
+  uint32 data_shards = 7;
+  uint32 parity_shards = 8;
+  uint32 shards_stored = 9;
+}
+
+message GetObjectRequest {
+  string bucket = 1;
+  string key = 2;
+}
+
+message GetObjectResponse {
+  string bucket = 1;
+  string key = 2;
+  bytes plaintext = 3;
+  string content_type = 4;
+  map<string, string> user_meta = 5;
+  string etag = 6;
+  uint64 key_epoch = 7;
+  bool degraded = 8;
+  string redirected_bucket = 9;
+}
+
+message DeleteObjectRequest {
+  string bucket = 1;
+  string key = 2;
+  string expected_etag = 3;
+}
+
+message DeleteObjectResponse {}
+
+message ObjectInfo {
+  string bucket = 1;
+  string key = 2;
+  string etag = 3;
+  uint64 plaintext_size = 4;
+  uint64 key_epoch = 5;
+  string content_type = 6;
+  bool inline = 7;
+}
+
+message ListObjectsRequest {
+  string bucket = 1;
+  string prefix = 2;
+  uint32 limit = 3;
+}
+
+message ListObjectsResponse {
+  repeated ObjectInfo objects = 1;
+}
+
+message RotateBucketKeyRequest {
+  string bucket = 1;
+  bool reencrypt = 2;
+}
+
+message RotateBucketKeyResponse {
+  uint64 new_key_epoch = 1;
+  uint32 reencrypted_objects = 2;
+}
+
+message ScrubDataNodeRequest {}
+
+message ScrubDataNodeResponse {
+  uint32 checked = 1;
+  uint32 healthy = 2;
+  uint32 corrupt = 3;
+}
+
+message WatchDataEventsRequest {}
+
+message DataOpEvent {
+  string op = 1;
+  string caller_anchor_id = 2;
+  string caller_realm_path = 3;
+  string bucket = 4;
+  string key = 5;
+  string manifest_version = 6;
+  int32 shard_index = 7;
+  uint64 bytes = 8;
+  string outcome = 9;
+  string rule_id = 10;
+  string grant_id = 11;
+  string pqc_suite = 12;
+  int64 latency_nanos = 13;
+  int64 at_unix_nanos = 14;
+  uint64 dropped = 15;
+}

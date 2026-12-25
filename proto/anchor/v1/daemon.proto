@@ -1,0 +1,28 @@
+// The daemon's own configuration file.
+syntax = "proto3";
+
+package anchor.v1;
+
+import "anchor/v1/observability.proto";
+
+option go_package = "github.com/veil-net/anchor/api/anchor/v1;anchorv1";
+
+// DaemonConfig is what anchord reads from the file named by -config.
+//
+// A generated schema rather than a hand-rolled parser, and protojson rather than YAML, for
+// three reasons that all pay for themselves. The file, the SetExport RPC and the anchorctl
+// flags are then literally the same shape and cannot drift apart. An unknown field is an
+// error, so a misspelling is refused rather than silently defaulted — a config file whose
+// typos are ignored is a config file that lies about what is running. And `make protocheck`
+// already guards the schema, so this needs no separate checking.
+//
+// The cost is that JSON has no comments. That is the price of not adding a YAML dependency
+// to a daemon that has none, and it is worth saying out loud rather than discovering.
+//
+// Nothing about the *anchor* is here. The daemon configures itself; an anchor's
+// configuration arrives with the Start call, which is what lets a program in any language
+// own its lifecycle.
+message DaemonConfig {
+  // Export is where this daemon's telemetry goes.
+  ExportConfig export = 1;
+}
