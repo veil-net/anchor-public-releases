@@ -64,10 +64,12 @@ message ExportConfig {
 
   // Flows exports a log record for each interval of each IP flow the daemon's observer records
   // (anchor.observed_flow) and each probe summary it emits (anchor.observed_probe), from the
-  // host's interfaces and from a running anchor's overlay, of each circuit the anchor relays
-  // (anchor.circuit), of each refusal rollup or host-defense alert (anchor.refused, with
-  // stage="host_defense" for host defense), and of each DataNode operation (anchor.data_op):
-  // see docs/observability.md. With no observer running, no IP flow is recorded. The anchor
+  // host's interfaces and from a running anchor's overlay (requires CAPABILITY_DISCOVERY), of
+  // each circuit the anchor relays (anchor.circuit), of each refusal rollup or host-defense
+  // alert (anchor.refused, with stage="host_defense" for host defense; active-defense refusals
+  // and host_defense alerts require CAPABILITY_DEFENSE), and of each DataNode operation
+  // (anchor.data_op, requires CAPABILITY_DATA_NODE and an uncut chain): see
+  // docs/observability.md. With no observer running, no IP flow is recorded. The anchor
   // follows its circuits and refusals only while this is on.
   bool flows = 19;
 

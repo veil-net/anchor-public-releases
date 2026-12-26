@@ -3,25 +3,36 @@ syntax = "proto3";
 
 package anchor.v1;
 
+import "anchor/v1/common.proto";
+
 option go_package = "github.com/veil-net/anchor/api/anchor/v1;anchorv1";
 
 // HostDefense manages opt-in host/LAN active-defense bindings (canaries, TCP tarpits,
-// host-to-overlay honeypot redirects, and deterministic rotating mirage decoys) beside or
+// plain IPv4/IPv6 honeypot redirects, and deterministic rotating mirage decoys) beside or
 // independently of a running anchor.
 //
 // Every binding is opt-in and strictly bounded in listeners, connections, per-source-IP rate,
 // payload size, and optional TTL. Bindings never overlap the anchor's own non-probeable underlay
-// UDP port, TCP fallback port, or DNS listen port, and never amplify UDP probes.
+// UDP port, TCP fallback port, or DNS listen port. UDP replies are capped at <=1.0x on public
+// listen addresses, or opt-in <=3.0x on explicit private/loopback/link-local/ULA addresses.
 service HostDefense {
+  // StartHostDefense installs a standalone realm credential for host active defense when no
+  // anchor is running. Local decoys run without a credential; a non-lapsed credential granting
+  // CAPABILITY_DEFENSE authorizes OTLP telemetry streaming.
+  rpc StartHostDefense(StartHostDefenseRequest) returns (StartHostDefenseResponse);
+
+  // SetHostDefenseCred renews the active standalone host-defense credential in place.
+  rpc SetHostDefenseCred(SetHostDefenseCredRequest) returns (SetHostDefenseCredResponse);
+
+  // StopHostDefense closes any standalone host-defense credential and stops all active bindings.
+  rpc StopHostDefense(StopHostDefenseRequest) returns (StopHostDefenseResponse);
+
   // AddHostDefenseBinding starts an opt-in host active-defense binding on explicit host ip:port
   // address(es). Refused with INVALID_ARGUMENT on malformed/out-of-range specs, ALREADY_EXISTS on
   // a duplicate id, RESOURCE_EXHAUSTED when daemon binding or listener limits are reached,
-  // PERMISSION_DENIED when a redirect target peer is refused by realm/taint/block policy,
   // FAILED_PRECONDITION with REASON_LISTEN_PORT_IN_USE if any address overlaps an existing binding,
-  // host listener, or the anchor's underlay/fallback/DNS ports, FAILED_PRECONDITION with
-  // REASON_HOST_REFUSED if the OS refuses to bind a socket (e.g. EACCES/EADDRNOTAVAIL), or
-  // FAILED_PRECONDITION with REASON_NOT_RUNNING when adding a redirect binding with no anchor
-  // running.
+  // host listener, or the anchor's underlay/fallback/DNS ports, or FAILED_PRECONDITION with
+  // REASON_HOST_REFUSED if the OS refuses to bind a socket (e.g. EACCES/EADDRNOTAVAIL).
   rpc AddHostDefenseBinding(AddHostDefenseBindingRequest) returns (AddHostDefenseBindingResponse);
 
   // RemoveHostDefenseBinding stops and removes a binding by id, tearing down its listeners and
@@ -53,6 +64,8 @@ enum HostDefenseCanaryAction {
   HOST_DEFENSE_CANARY_ACTION_UNSPECIFIED = 0;
   HOST_DEFENSE_CANARY_ACTION_BLACKHOLE = 1;
   HOST_DEFENSE_CANARY_ACTION_BANNER = 2;
+  HOST_DEFENSE_CANARY_ACTION_INTERACTIVE = 3;
+  HOST_DEFENSE_CANARY_ACTION_TARPIT = 4;
 }
 
 // HostDefenseBindingSpec configures one opt-in host-side active-defense binding.
@@ -80,7 +93,7 @@ message HostDefenseBindingSpec {
   bool tiny_window = 9;
 
   // Redirect options.
-  string target_anchor_id = 10;
+  string target_addr = 10;
   uint32 target_port = 11;
 
   // Mirage options.
@@ -96,6 +109,15 @@ message HostDefenseBindingSpec {
 
   // TtlNanos is an optional automatic expiry duration (0 = no expiry, maximum 7 days).
   int64 ttl_nanos = 19;
+
+  // Realistic active-defense options.
+  string tarpit_mode = 20;
+  uint32 jitter_pct = 21;
+  string redirect_fallback = 22;
+  bool proxy_v2 = 23;
+  uint32 max_udp_amp_factor = 24;
+  string persona_mix = 25;
+  string tls_common_name = 26;
 }
 
 // HostDefenseBinding describes one active host-defense binding and its counters.
@@ -118,6 +140,11 @@ message HostDefenseState {
   uint64 total_rate_limited = 5;
   uint64 total_bytes_sent = 6;
   bool anchor_attached = 7;
+  bool standalone = 8;
+  bool cred_lapsed = 9;
+  bool export_permitted = 10;
+  int64 cred_not_after_unix_nanos = 11;
+  repeated string realm_path = 12;
 }
 
 // HostDefenseEvent is one rate-limited alert emitted when an external or LAN source hits a decoy.
@@ -130,11 +157,39 @@ message HostDefenseEvent {
   string dest_addr = 6;
   string interface = 7;
   string action = 8;
-  string target_anchor_id = 9;
+  string target_addr = 9;
   uint64 bytes_in = 10;
   uint64 bytes_out = 11;
   int64 at_unix_nanos = 12;
   uint64 dropped = 13;
+  string probe_detail = 14;
+  string payload_sample = 15;
+}
+
+message StartHostDefenseRequest {
+  Secret identity = 1;
+  Secret identity_passphrase = 2;
+  Secret realm_root = 3;
+  Secret realm_cred = 4;
+}
+
+message StartHostDefenseResponse {
+  HostDefenseState state = 1;
+}
+
+message SetHostDefenseCredRequest {
+  Secret realm_cred = 1;
+}
+
+message SetHostDefenseCredResponse {
+  HostDefenseState state = 1;
+  int64 previous_not_after_unix_nanos = 2;
+}
+
+message StopHostDefenseRequest {}
+
+message StopHostDefenseResponse {
+  HostDefenseState state = 1;
 }
 
 message AddHostDefenseBindingRequest {
