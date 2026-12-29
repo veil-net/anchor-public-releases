@@ -22,16 +22,21 @@ service DataNode {
   // CreateBucket creates a bucket locally on this DataNode.
   rpc CreateBucket(CreateBucketRequest) returns (CreateBucketResponse);
 
+  // DeleteBucket deletes an empty bucket locally and across eligible cluster peers.
+  rpc DeleteBucket(DeleteBucketRequest) returns (DeleteBucketResponse);
+
   // ListBuckets returns all locally known buckets and their active key epochs.
   rpc ListBuckets(ListBucketsRequest) returns (ListBucketsResponse);
 
   // PutObject encrypts, erasure-codes (or inlines), signs, and distributes an object
   // across zone-aware HRW peers honoring PolicyDataACL, PolicyDataFreeze, and residency.
-  rpc PutObject(PutObjectRequest) returns (PutObjectResponse);
+  // The first frame must be header; subsequent frames carry payload chunks.
+  rpc PutObject(stream PutObjectRequest) returns (PutObjectResponse);
 
   // GetObject fetches, verifies (SHA3-512 + Merkle), RS-reconstructs (self-healing if
-  // degraded), and decrypts an object.
-  rpc GetObject(GetObjectRequest) returns (GetObjectResponse);
+  // degraded), and decrypts an object (or requested byte range), streaming header first
+  // followed by payload chunks.
+  rpc GetObject(GetObjectRequest) returns (stream GetObjectResponse);
 
   // DeleteObject commits and replicates a signed tombstone manifest.
   rpc DeleteObject(DeleteObjectRequest) returns (DeleteObjectResponse);
@@ -46,6 +51,11 @@ service DataNode {
   // ScrubDataNode verifies all local flat-file shards against their SHA3-512 hashes
   // and queues event-driven repair for any corrupt shards.
   rpc ScrubDataNode(ScrubDataNodeRequest) returns (ScrubDataNodeResponse);
+
+  // RotateS3Credentials mints a fresh crypto/rand S3 SigV4 keypair, persists it
+  // under <dir>/meta/s3.creds (mode 0600), rewrites s3_credentials_file if set,
+  // and swaps the active credentials live without restarting the S3 listener.
+  rpc RotateS3Credentials(RotateS3CredentialsRequest) returns (RotateS3CredentialsResponse);
 
   // WatchDataEvents streams live anchor.data_op audit events until the client leaves
   // or the daemon shuts down.
@@ -85,6 +95,12 @@ message DataNodeConfig {
   // S3CredentialsFile optionally writes an AWS INI credentials file (mode 0600) on start.
   // Confined to -credentials-dir when set.
   string s3_credentials_file = 10;
+
+  // MaxBytes caps total stored .shard bytes on this node (0 = unlimited up to disk free space).
+  uint64 max_bytes = 11;
+
+  // MaxObjectBytes caps single object plaintext size (0 = unlimited).
+  uint64 max_object_bytes = 12;
 }
 
 message DataNodeState {
@@ -110,6 +126,13 @@ message DataNodeState {
   string s3_listen = 20;
   string s3_region = 21;
   string s3_access_key_id = 22;
+  uint64 max_bytes = 23;
+  uint64 stored_bytes = 24;
+  uint64 available_bytes = 25;
+  uint64 disk_free_bytes = 26;
+  uint64 disk_total_bytes = 27;
+  uint64 max_object_bytes = 28;
+  repeated string s3_endpoints = 29;
 }
 
 message StartDataNodeRequest {
@@ -147,20 +170,33 @@ message CreateBucketRequest {
 
 message CreateBucketResponse {}
 
+message DeleteBucketRequest {
+  string name = 1;
+}
+
+message DeleteBucketResponse {}
+
 message ListBucketsRequest {}
 
 message ListBucketsResponse {
   repeated BucketInfo buckets = 1;
 }
 
-message PutObjectRequest {
+message PutObjectHeader {
   string bucket = 1;
   string key = 2;
-  bytes plaintext = 3;
-  string content_type = 4;
-  map<string, string> user_meta = 5;
-  string expected_etag = 6;
-  bool if_none_match = 7;
+  string content_type = 3;
+  map<string, string> user_meta = 4;
+  string expected_etag = 5;
+  bool if_none_match = 6;
+  uint64 content_length = 7;
+}
+
+message PutObjectRequest {
+  oneof payload {
+    PutObjectHeader header = 1;
+    bytes chunk = 2;
+  }
 }
 
 message PutObjectResponse {
@@ -178,18 +214,29 @@ message PutObjectResponse {
 message GetObjectRequest {
   string bucket = 1;
   string key = 2;
+  uint64 offset = 3;
+  uint64 length = 4; // 0 means through EOF
+}
+
+message GetObjectHeader {
+  string bucket = 1;
+  string key = 2;
+  string content_type = 3;
+  map<string, string> user_meta = 4;
+  string etag = 5;
+  uint64 key_epoch = 6;
+  uint64 plaintext_size = 7;
+  uint64 range_start = 8;
+  uint64 range_length = 9;
+  bool degraded = 10;
+  string redirected_bucket = 11;
 }
 
 message GetObjectResponse {
-  string bucket = 1;
-  string key = 2;
-  bytes plaintext = 3;
-  string content_type = 4;
-  map<string, string> user_meta = 5;
-  string etag = 6;
-  uint64 key_epoch = 7;
-  bool degraded = 8;
-  string redirected_bucket = 9;
+  oneof payload {
+    GetObjectHeader header = 1;
+    bytes chunk = 2;
+  }
 }
 
 message DeleteObjectRequest {
@@ -236,6 +283,16 @@ message ScrubDataNodeResponse {
   uint32 checked = 1;
   uint32 healthy = 2;
   uint32 corrupt = 3;
+}
+
+message RotateS3CredentialsRequest {}
+
+message RotateS3CredentialsResponse {
+  string s3_access_key_id = 1;
+  string s3_secret_access_key = 2;
+  string s3_listen = 3;
+  string s3_region = 4;
+  repeated string s3_endpoints = 5;
 }
 
 message WatchDataEventsRequest {}
