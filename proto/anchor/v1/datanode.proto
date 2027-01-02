@@ -9,8 +9,9 @@ option go_package = "github.com/veil-net/anchor/api/anchor/v1;anchorv1";
 // engine running in dedicated or co-located mode alongside a hosted anchor.
 service DataNode {
   // StartDataNode opens the local flat-file shard store and WAL at config.dir
-  // and begins serving anchor/data/1 once an anchor is attached. Confined to
-  // -credentials-dir when set.
+  // and begins serving anchor/data/1 once an anchor is attached. In gateway_only
+  // mode it opens no local store or WAL and does not serve anchor/data/1. Confined
+  // to -credentials-dir when set.
   rpc StartDataNode(StartDataNodeRequest) returns (StartDataNodeResponse);
 
   // StopDataNode cleanly shuts down anchor/data/1 serving and closes the local store.
@@ -19,14 +20,23 @@ service DataNode {
   // GetDataNodeState returns the current DataNode configuration, PQC suite, and counters.
   rpc GetDataNodeState(GetDataNodeStateRequest) returns (GetDataNodeStateResponse);
 
-  // CreateBucket creates a bucket locally on this DataNode.
+  // CreateBucket creates a bucket locally on this DataNode, or on eligible
+  // cluster peers in gateway_only mode.
   rpc CreateBucket(CreateBucketRequest) returns (CreateBucketResponse);
 
-  // DeleteBucket deletes an empty bucket locally and across eligible cluster peers.
+  // DeleteBucket deletes an empty bucket locally and across eligible cluster peers;
+  // in gateway_only mode it fans out to eligible cluster peers.
   rpc DeleteBucket(DeleteBucketRequest) returns (DeleteBucketResponse);
 
-  // ListBuckets returns all locally known buckets and their active key epochs.
+  // ListBuckets returns all locally known buckets and their active key epochs;
+  // in gateway_only mode it unions bucket lists across eligible cluster peers.
   rpc ListBuckets(ListBucketsRequest) returns (ListBucketsResponse);
+
+  // HeadBucket returns bucket metadata, local object/byte counts, and effective
+  // bucket policy metadata. Per-suspect freezes are excluded from
+  // worm_frozen/freeze_reason; redirected_bucket is populated for the local
+  // 0600 control socket.
+  rpc HeadBucket(HeadBucketRequest) returns (HeadBucketResponse);
 
   // PutObject encrypts, erasure-codes (or inlines), signs, and distributes an object
   // across zone-aware HRW peers honoring PolicyDataACL, PolicyDataFreeze, and residency.
@@ -35,7 +45,8 @@ service DataNode {
 
   // GetObject fetches, verifies (SHA3-512 + Merkle), RS-reconstructs (self-healing if
   // degraded), and decrypts an object (or requested byte range), streaming header first
-  // followed by payload chunks.
+  // followed by payload chunks. On successful stream completion, trailing metadata
+  // carries x-veilnet-degraded ("true" or "false").
   rpc GetObject(GetObjectRequest) returns (stream GetObjectResponse);
 
   // DeleteObject commits and replicates a signed tombstone manifest.
@@ -55,16 +66,23 @@ service DataNode {
   // RotateS3Credentials mints a fresh crypto/rand S3 SigV4 keypair, persists it
   // under <dir>/meta/s3.creds (mode 0600), rewrites s3_credentials_file if set,
   // and swaps the active credentials live without restarting the S3 listener.
+  // In gateway_only mode it updates credentials in memory only.
   rpc RotateS3Credentials(RotateS3CredentialsRequest) returns (RotateS3CredentialsResponse);
 
   // WatchDataEvents streams live anchor.data_op audit events until the client leaves
   // or the daemon shuts down.
   rpc WatchDataEvents(WatchDataEventsRequest) returns (stream DataOpEvent);
+
+  // InspectObject returns manifest metadata, deterministic HRW shard placement,
+  // and optional live shard presence probes across eligible cluster peers.
+  // Never exposes KEM ciphertexts, sealed DEKs, object salts, or inline ciphertext.
+  rpc InspectObject(InspectObjectRequest) returns (InspectObjectResponse);
 }
 
 message DataNodeConfig {
   // Dir is the local directory storing shards/, meta/wal.log, meta/snapshot.bin,
-  // and meta/storage.kem. Required.
+  // and meta/storage*.kem. Required unless gateway_only is true, in which case it
+  // must be empty.
   string dir = 1;
 
   // Zone is an optional explicit failure-domain label for HRW placement.
@@ -79,8 +97,9 @@ message DataNodeConfig {
   int64 scrub_interval_nanos = 5;
 
   // S3Listen optionally enables the pure-stdlib S3-compatible HTTP gateway on either
-  // "overlay:<port>" (userspace VeilNet overlay IPv6) or an explicit host "<ip>:<port>".
-  // Empty disables the S3 gateway.
+  // "overlay:<port>" (userspace VeilNet overlay IPv6 / TUN dual-stack; forbidden when
+  // gateway_only is true), or an explicit host "<ip>:<port>" (port 0 is allowed on
+  // loopback addresses, e.g. "127.0.0.1:0" or "[::1]:0"). Empty disables the S3 gateway.
   string s3_listen = 6;
 
   // S3Region sets the AWS SigV4 region (empty defaults to "veilnet").
@@ -101,6 +120,10 @@ message DataNodeConfig {
 
   // MaxObjectBytes caps single object plaintext size (0 = unlimited).
   uint64 max_object_bytes = 12;
+
+  // GatewayOnly runs as a stateless S3/gRPC cluster router with zero local shard
+  // store, WAL, disk writes, scrub loop, or OffersData advertisement.
+  bool gateway_only = 13;
 }
 
 message DataNodeState {
@@ -133,6 +156,7 @@ message DataNodeState {
   uint64 disk_total_bytes = 27;
   uint64 max_object_bytes = 28;
   repeated string s3_endpoints = 29;
+  bool gateway_only = 30;
 }
 
 message StartDataNodeRequest {
@@ -162,6 +186,26 @@ message GetDataNodeStateResponse {
 message BucketInfo {
   string name = 1;
   uint64 key_epoch = 2;
+  int64 created_at_unix_nanos = 3;
+}
+
+message HeadBucketRequest {
+  string name = 1;
+}
+
+message HeadBucketResponse {
+  string name = 1;
+  uint64 key_epoch = 2;
+  int64 created_at_unix_nanos = 3;
+  string redirected_bucket = 4;
+  uint64 local_objects = 5;
+  uint64 local_bytes = 6;
+  repeated string residency_taints = 7;
+  repeated string residency_realms = 8;
+  bool worm_frozen = 9;
+  string freeze_reason = 10;
+  bool default_deny = 11;
+  bool require_jit_dek_wrap = 12;
 }
 
 message CreateBucketRequest {
@@ -228,8 +272,10 @@ message GetObjectHeader {
   uint64 plaintext_size = 7;
   uint64 range_start = 8;
   uint64 range_length = 9;
-  bool degraded = 10;
   string redirected_bucket = 11;
+  bool inline = 12;
+  uint32 data_shards = 13;
+  uint32 parity_shards = 14;
 }
 
 message GetObjectResponse {
@@ -255,6 +301,8 @@ message ObjectInfo {
   uint64 key_epoch = 5;
   string content_type = 6;
   bool inline = 7;
+  uint32 data_shards = 8;
+  uint32 parity_shards = 9;
 }
 
 message ListObjectsRequest {
@@ -313,4 +361,53 @@ message DataOpEvent {
   int64 latency_nanos = 13;
   int64 at_unix_nanos = 14;
   uint64 dropped = 15;
+}
+
+message InspectObjectRequest {
+  string bucket = 1;
+  string key = 2;
+  bool probe_shards = 3;
+  uint32 max_stripes = 4; // 0 defaults to 256; capped at 1024
+}
+
+message ShardPlacement {
+  uint32 shard_index = 1;
+  string shard_hash = 2; // hex SHA3-512
+  string expected_node_id = 3;
+  string expected_zone = 4;
+  repeated string present_on_nodes = 5; // populated when probe_shards=true
+  bool missing_from_expected = 6;       // populated when probe_shards=true
+}
+
+message StripePlacement {
+  uint64 stripe_id = 1;
+  uint32 plaintext_len = 2;
+  uint32 ciphertext_len = 3;
+  repeated ShardPlacement shards = 4;
+}
+
+message InspectObjectResponse {
+  string bucket = 1;
+  string key = 2;
+  string etag = 3;
+  string manifest_version = 4;
+  string writer_id = 5;
+  string writer_suite = 6;
+  uint64 plaintext_size = 7;
+  uint64 ciphertext_size = 8;
+  uint64 key_epoch = 9;
+  string content_type = 10;
+  map<string, string> user_meta = 11;
+  bool inline = 12;
+  uint32 data_shards = 13;
+  uint32 parity_shards = 14;
+  uint32 index_depth = 15;
+  uint64 stripe_count = 16;
+  bool stripes_truncated = 17;
+  repeated string dek_recipient_ids = 18; // AnchorIDs only; never KEM/DEK/salt/ciphertext
+  repeated ShardPlacement index_shards = 19;
+  repeated StripePlacement stripes = 20;
+  bool probed = 21;
+  bool repair_needed = 22;
+  bool index_shards_truncated = 23;
 }

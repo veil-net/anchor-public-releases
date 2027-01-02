@@ -53,8 +53,8 @@ service Node {
   rpc GetRefusals(GetRefusalsRequest) returns (GetRefusalsResponse);
 
   // CollectTelemetry asks one anchor in this realm to report its own status, routes and
-  // counters: a Telemetry order, which this anchor's credential must grant (the telemetry
-  // capability).
+  // counters (plus optional non-secret DataNode summary state when available): a Telemetry
+  // order, which this anchor's credential must grant (CAPABILITY_TELEMETRY or CAPABILITY_DATA).
   //
   // A pull, once, on demand, to that anchor alone: on the connection this anchor holds to it,
   // or along the path a frame to it would take through relays. Nothing is dialled for it.
@@ -615,6 +615,26 @@ message CollectTelemetryRequest {
   string peer = 1;
 }
 
+message DataNodeSummary {
+  bool running = 1;
+  bool gateway_only = 2;
+  string zone = 3;
+  string pqc_suite = 4;
+  uint32 data_shards = 5;
+  uint32 parity_shards = 6;
+  uint64 max_object_bytes = 7;
+  string s3_region = 8;
+  repeated string s3_endpoints = 9;
+  uint32 buckets = 10;
+  uint32 objects = 11;
+  uint32 shards = 12;
+  uint64 stored_bytes = 13;
+  uint64 max_bytes = 14;
+  uint64 available_bytes = 15;
+  uint64 disk_free_bytes = 16;
+  uint64 disk_total_bytes = 17;
+}
+
 message CollectTelemetryResponse {
   string peer = 1;
 
@@ -631,8 +651,8 @@ message CollectTelemetryResponse {
   int32 mtu = 6;
 
   // Truncated says the answer did not fit and something was left out: samples, or routes, or
-  // some of the anchors carrying one network. Reported rather than inferred: a short answer
-  // and a trimmed one look identical and mean different things.
+  // some of the anchors carrying one network, or DataNode fields. Reported rather than inferred:
+  // a short answer and a trimmed one look identical and mean different things.
   bool truncated = 7;
 
   // Samples are the reporting anchor's own metrics, in the shape GetMetrics returns
@@ -641,6 +661,10 @@ message CollectTelemetryResponse {
 
   // Routes is what the reporting anchor routes. Empty means an anchor that routes nothing.
   repeated RouteEntry routes = 9;
+
+  // DataNode is optional non-secret DataNode and S3 gateway state. Never carries local paths,
+  // raw bind addresses, or S3 credentials.
+  DataNodeSummary data_node = 10;
 }
 
 message ListRoutesRequest {}

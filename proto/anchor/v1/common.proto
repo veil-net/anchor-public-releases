@@ -395,6 +395,10 @@ message Peer {
   // OffersData reports whether this peer has advertised that it serves the
   // anchor/data/1 decentralized PQC RAID data node protocol.
   bool offers_data = 21;
+
+  // Zone is the optional failure-domain zone label (e.g. "eu-west-1a") advertised by
+  // this peer for HRW shard placement. Populated only when offers_data is true.
+  string zone = 22;
 }
 
 // RealmRelation is where another anchor's realm stands to this anchor's.
